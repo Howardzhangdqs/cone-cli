@@ -150,7 +150,8 @@ cone-cli tun on                   # 开启 TUN 全局透明代理
 
 - **国内 / 未知域名**：上游 DNS 带 `#disable-ipv6=true`，只返回 A（无 AAAA）。微信（WeChatAppEx）等 App 走 IPv4 直连，不会掉进「TUN 本地代答 v6 握手 → 直连 v6 超时 → App 不回退 IPv4」的坑。
 - **代理域名**（`rule-providers.proxy-domain`，来源 Loyalsoldier `proxy.txt`）：返回 fake A/AAAA，mihomo 把域名交给代理端解析，避免本地 DNS 污染；海外 v4/v6 都走代理。
-- **规则**：仍是 `GEOIP,CN,DIRECT` → `MATCH,<代理组>`，v4/v6 同一套判断。
+- **规则**：`RULE-SET,cn-ip4` / `RULE-SET,cn-ip6`（APNIC 衍生的 CN 段，每日更新）→ `GEOIP,CN,DIRECT` → `MATCH,<代理组>`，v4/v6 同一套判断。
+- `cn-ip4` / `cn-ip6` / `proxy-domain` 由 `cone-cli update` / `sub use` 自动补回，不会被订阅覆盖。
 
 > 注意：mihomo 的 `disable-ipv6` 参数必须写成 `#disable-ipv6=true`；本版本裸写 `#disable-ipv6` 会让整个上游查询失败（A 也返回空）。
 

@@ -41,7 +41,45 @@ const PROVIDER_BLOCK: &str = r#"rule-providers:
         format: yaml
         url: https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt
         path: ./ruleset/proxy-domain.yaml
+        interval: 86400
+    cn-ip4:
+        type: http
+        behavior: ipcidr
+        format: text
+        url: https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt
+        path: ./ruleset/cn-ip4.txt
+        interval: 86400
+    cn-ip6:
+        type: http
+        behavior: ipcidr
+        format: text
+        url: https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt
+        path: ./ruleset/cn-ip6.txt
         interval: 86400"#;
+
+const PROVIDERS: [(&str, &str, &str, &str, &str); 3] = [
+    (
+        "proxy-domain",
+        "domain",
+        "yaml",
+        "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt",
+        "proxy-domain.yaml",
+    ),
+    (
+        "cn-ip4",
+        "ipcidr",
+        "text",
+        "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt",
+        "cn-ip4.txt",
+    ),
+    (
+        "cn-ip6",
+        "ipcidr",
+        "text",
+        "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt",
+        "cn-ip6.txt",
+    ),
+];
 
 /// 默认 tun.yaml 模板。tun: 段第一行必须是 enable —— cone-cli tun on/off
 /// 按行翻转紧邻 `tun:` 下一行的 enable 值 (见 cmds::flip_tun_in_config)。
@@ -396,27 +434,31 @@ pub fn ensure_dns_overlay(conf: &str) {
 /// 确保 rule-providers 里有 proxy-domain (供 fake-ip-filter 与订阅路由使用)。
 pub fn ensure_rule_provider(conf: &str) {
     let content = std::fs::read_to_string(conf).unwrap_or_default();
-    if content.lines().any(|l| l.trim() == "proxy-domain:") {
+    let missing: Vec<_> = PROVIDERS
+        .iter()
+        .filter(|p| !content.lines().any(|l| l.trim() == format!("{}:", p.0)))
+        .collect();
+    if missing.is_empty() {
         return;
     }
-    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
 
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
     if let Some(rp) = lines.iter().position(|l| l == "rule-providers:") {
         let end = block_end(&lines, rp);
         let indent = child_indent(&lines, rp, end);
         let child = format!("{indent}    ");
-        let mut block = vec![
-            format!("{indent}proxy-domain:"),
-            format!("{child}type: http"),
-            format!("{child}behavior: domain"),
-            format!("{child}format: yaml"),
-            format!(
-                "{child}url: https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt"
-            ),
-            format!("{child}path: ./ruleset/proxy-domain.yaml"),
-            format!("{child}interval: 86400"),
-        ];
-        lines.splice(rp + 1..rp + 1, block.drain(..));
+        let mut block = Vec::new();
+        for p in missing {
+            let (name, behavior, format, url, path) = *p;
+            block.push(format!("{indent}{name}:"));
+            block.push(format!("{child}type: http"));
+            block.push(format!("{child}behavior: {behavior}"));
+            block.push(format!("{child}format: {format}"));
+            block.push(format!("{child}url: {url}"));
+            block.push(format!("{child}path: ./ruleset/{path}"));
+            block.push(format!("{child}interval: 86400"));
+        }
+        lines.splice(end..end, block);
     } else {
         let pos = lines.iter().position(|l| l == "proxies:").unwrap_or(0);
         let block: Vec<String> = PROVIDER_BLOCK.lines().map(str::to_string).collect();
@@ -427,12 +469,44 @@ pub fn ensure_rule_provider(conf: &str) {
     std::fs::write(conf, out).unwrap_or_else(|e| die(&format!("注入 rule-providers 失败: {e}")));
 }
 
+/// 在 GEOIP,CN 之前插入 CN IPv4/IPv6 规则集:
+/// GeoIP 库对 CDN/新分配段和 IPv6 的覆盖有限, 用 APNIC 衍生的 CN 段列表兜底,
+/// 减少「海外 IP 被误判成 CN → 直连」的情况。
+pub fn ensure_cn_ip_rules(conf: &str) {
+    let content = std::fs::read_to_string(conf).unwrap_or_default();
+    let missing: Vec<&str> = ["cn-ip4", "cn-ip6"]
+        .iter()
+        .copied()
+        .filter(|name| !content.lines().any(|l| l.contains(&format!("RULE-SET,{name},"))))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let anchor = lines
+        .iter()
+        .position(|l| l.trim() == "- GEOIP,CN,DIRECT")
+        .or_else(|| lines.iter().position(|l| l.trim().starts_with("- MATCH,")));
+    let Some(i) = anchor else { return };
+    let indent = " ".repeat(indent_of(&lines[i]));
+    let ins: Vec<String> = missing
+        .iter()
+        .map(|name| format!("{indent}- RULE-SET,{name},DIRECT"))
+        .collect();
+    lines.splice(i..i, ins);
+
+    let out = format!("{}\n", lines.join("\n"));
+    std::fs::write(conf, out).unwrap_or_else(|e| die(&format!("注入 CN IP 规则失败: {e}")));
+}
+
 /// 统一入口: 订阅 update / sub use / tun on 时调用。返回是否新建 tun.yaml。
 pub fn apply(conf: &str, conf_dir: &str) -> bool {
     let created = ensure_tun_yaml(conf_dir);
     inject_tun_at(conf, conf_dir);
     ensure_dns_overlay(conf);
     ensure_rule_provider(conf);
+    ensure_cn_ip_rules(conf);
     created
 }
 #[cfg(test)]
@@ -509,8 +583,37 @@ proxies: []
         assert!(once.contains("rule-providers:"));
         assert!(once.contains("proxy-domain:"));
         assert!(once.contains("behavior: domain"));
+        assert!(once.contains("cn-ip4:"));
+        assert!(once.contains("cn-ip6:"));
+        assert!(once.contains("behavior: ipcidr"));
 
         ensure_rule_provider(path);
+        let twice = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(once, twice);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cn_ip_rules_are_inserted_before_geoip_once() {
+        let dir = temp_dir("cnrules");
+        let p = dir.join("config.yaml");
+        std::fs::write(
+            &p,
+            "rules:\n    - GEOIP,CN,DIRECT\n    - MATCH,Bitz Net\n",
+        )
+        .unwrap();
+        let path = p.to_str().unwrap();
+
+        ensure_cn_ip_rules(path);
+        let once = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            once.contains(
+                "    - RULE-SET,cn-ip4,DIRECT\n    - RULE-SET,cn-ip6,DIRECT\n    - GEOIP,CN,DIRECT"
+            ),
+            "{once}"
+        );
+
+        ensure_cn_ip_rules(path);
         let twice = std::fs::read_to_string(&p).unwrap();
         assert_eq!(once, twice);
         let _ = std::fs::remove_dir_all(&dir);
