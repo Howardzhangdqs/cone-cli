@@ -144,11 +144,26 @@ cone-cli service status           # 查看 mihomo 服务状态
 cone-cli tun on                   # 开启 TUN 全局透明代理
 ```
 
-## TUN 与 IPv6（微信公众号打不开？）
+## TUN 双栈与微信直连
 
-家宽环境常见「网卡拿到 ULA IPv6（运营商 NAT66）但到部分 v6 目标实际不通」。TUN 模式下 mihomo 会在本地替远端完成 TCP 握手，微信（WeChatAppEx 渲染公众号文章）等 App 误以为 IPv6 可用、放弃 IPv4 回退，表现为公众号文章反复转圈打不开，mihomo 日志里大量 `dial DIRECT ... [240e:...]:443 i/o timeout`。
+`cone-cli tun on` 会生成顶层 `~/.config/mihomo/tun.yaml`，把 TUN 设为双栈（`ipv6: true` + `tun.inet6-address`），并给每个订阅注入一套 DNS 分流：
 
-`cone-cli tun on` 首次会生成顶层 `~/.config/mihomo/tun.yaml` 并注入各订阅 config，其中顶层 `ipv6: false` 会让 mihomo 清空 TUN 的 IPv6 接管（`tun.inet6-address` 置空），IPv6 保持物理网卡原生路径（快速失败 → App 正常回退 IPv4），微信恢复可用；IPv4 流量仍全程走 TUN。若你的网络 IPv6 完整可用且需要代理 v6 流量，把 `tun.yaml` 里的 `ipv6` 改回 `true` 后再执行 `cone-cli tun on` 即可。
+- **国内 / 未知域名**：上游 DNS 带 `#disable-ipv6=true`，只返回 A（无 AAAA）。微信（WeChatAppEx）等 App 走 IPv4 直连，不会掉进「TUN 本地代答 v6 握手 → 直连 v6 超时 → App 不回退 IPv4」的坑。
+- **代理域名**（`rule-providers.proxy-domain`，来源 Loyalsoldier `proxy.txt`）：返回 fake A/AAAA，mihomo 把域名交给代理端解析，避免本地 DNS 污染；海外 v4/v6 都走代理。
+- **规则**：仍是 `GEOIP,CN,DIRECT` → `MATCH,<代理组>`，v4/v6 同一套判断。
+
+> 注意：mihomo 的 `disable-ipv6` 参数必须写成 `#disable-ipv6=true`；本版本裸写 `#disable-ipv6` 会让整个上游查询失败（A 也返回空）。
+
+系统 DNS 需要指向 mihomo 的 DNS（`127.0.0.1:7874`），否则 systemd-resolved 会走路由器 DNS，绕过上面的 A/AAAA 策略。例如：
+
+```sh
+IFACE=$(ip route show default | awk '{print $5; exit}')
+sudo resolvectl dns "$IFACE" 127.0.0.1:7874
+sudo resolvectl domain "$IFACE" '~.'
+sudo resolvectl flush-caches
+```
+
+`cone-cli` 只负责生成/注入 mihomo 配置，不改系统 DNS。
 
 ## 多订阅管理
 
@@ -245,7 +260,7 @@ cone-cli tun on                   # 开启 TUN 全局透明代理
 │   │   ├── measure.rs    # 延迟并发 + 流式吞吐测速（SpeedDetail）
 │   │   ├── ui.rs         # 颜色 / delay_tag / 表格渲染（unicode-width）
 │   │   ├── cmds.rs       # 全部子命令实现
-│   │   ├── tun.rs        # tun.yaml 生成/注入（TUN 不接管 IPv6）
+│   │   ├── tun.rs        # tun.yaml + DNS 分流注入（双栈 TUN / 微信直连）
 │   │   └── mihomo_setup.rs # mihomo 核心自动下载 + service 引导安装
 │   └── Cargo.toml
 └── mihomo@.service       # systemd 模板服务（TUN 需要 cap_net_admin）

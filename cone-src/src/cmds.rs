@@ -537,8 +537,8 @@ async fn pull_one(client: &Client, cfg: &Config, name: &str, url: Option<&str>) 
     std::fs::write(&conf, &body).unwrap_or_else(|e| die(&format!("写入配置失败: {e}")));
     std::fs::write(&suburl, &url).unwrap_or_else(|e| die(&format!("保存订阅地址失败: {e}")));
 
-    // 注入 tun.yaml (幂等: 无 ^tun: 段则追加, 有则只同步顶层 ipv6 行, 见 tun.rs)
-    crate::tun::inject_tun_at(&conf, &cfg.conf_dir);
+    // 注入 TUN/DNS 托管配置 (幂等, 见 tun.rs)
+    crate::tun::apply(&conf, &cfg.conf_dir);
     // 确保 external-controller 开启 (与 cfg.api 一致), 否则 cone-cli 无法连接 mihomo API
     if let Err(e) = ensure_external_controller_at(&conf, &cfg.api) {
         eprintln!("{}⚠ 注入 external-controller 失败: {e}{}", c.yellow, c.reset);
@@ -793,7 +793,7 @@ pub async fn cmd_sub(client: &Client, cfg: &Config, action: &str, name: Option<&
                 set_current_sub(cfg, name);
                 ensure_symlink(cfg, name);
                 // 切换的订阅可能早于 tun.yaml 创建, 补注入 (幂等)
-                crate::tun::inject_tun_at(&cfg.conf, &cfg.conf_dir);
+                crate::tun::apply(&cfg.conf, &cfg.conf_dir);
                 reload_mihomo(cfg).await;
                 let nodes = std::fs::read_to_string(sub_conf(cfg, name))
                     .ok().map(|s| count_proxies(&s)).unwrap_or(0);
@@ -939,13 +939,11 @@ pub async fn cmd_tun(client: &Client, cfg: &Config, act: &str) {
             if client.version().await == "?" {
                 die("mihomo 未运行。先执行: cone-cli start (或 cone-cli service on)");
             }
-            // 首次: 生成顶层 tun.yaml (含 ipv6:false — 防 TUN 接管残缺 IPv6,
-            // 否则微信等 App 被 TUN 本地代答握手骗过、失去 IPv4 回退, 公众号打不开)
-            if crate::tun::ensure_tun_yaml(&cfg.conf_dir) {
-                println!("{}✓ 已生成 {}/tun.yaml (ipv6:false — TUN 不接管 IPv6){}", c.dim, cfg.conf_dir, c.reset);
+            // 生成/迁移顶层 tun.yaml (双栈 TUN), 并注入 DNS 分流:
+            // 国内域名只解析 A, 微信走 IPv4 直连; 代理域名走 fake-ip, 海外 v4/v6 走代理。
+            if crate::tun::apply(&cfg.conf, &cfg.conf_dir) {
+                println!("{}✓ 已生成 {}/tun.yaml (双栈 TUN + DNS 分流){}", c.dim, cfg.conf_dir, c.reset);
             }
-            // 注入到当前订阅 config (幂等), 再翻转 enable (对齐 sed /{n;s/...}/)
-            crate::tun::inject_tun_at(&cfg.conf, &cfg.conf_dir);
             let _ = flip_tun_in_config(cfg, true);
             // 热重载从磁盘重读 (PATCH 无法应用顶层 ipv6); 首次重建 TUN 可能
             // device busy, 隔 2s 重试一次
