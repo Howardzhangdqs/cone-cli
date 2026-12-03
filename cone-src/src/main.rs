@@ -2,6 +2,7 @@ mod api;
 mod cmds;
 mod measure;
 mod mihomo_setup;
+mod tun;
 mod ui;
 
 use api::{Client, Config};

@@ -144,6 +144,12 @@ cone-cli service status           # 查看 mihomo 服务状态
 cone-cli tun on                   # 开启 TUN 全局透明代理
 ```
 
+## TUN 与 IPv6（微信公众号打不开？）
+
+家宽环境常见「网卡拿到 ULA IPv6（运营商 NAT66）但到部分 v6 目标实际不通」。TUN 模式下 mihomo 会在本地替远端完成 TCP 握手，微信（WeChatAppEx 渲染公众号文章）等 App 误以为 IPv6 可用、放弃 IPv4 回退，表现为公众号文章反复转圈打不开，mihomo 日志里大量 `dial DIRECT ... [240e:...]:443 i/o timeout`。
+
+`cone-cli tun on` 首次会生成顶层 `~/.config/mihomo/tun.yaml` 并注入各订阅 config，其中顶层 `ipv6: false` 会让 mihomo 清空 TUN 的 IPv6 接管（`tun.inet6-address` 置空），IPv6 保持物理网卡原生路径（快速失败 → App 正常回退 IPv4），微信恢复可用；IPv4 流量仍全程走 TUN。若你的网络 IPv6 完整可用且需要代理 v6 流量，把 `tun.yaml` 里的 `ipv6` 改回 `true` 后再执行 `cone-cli tun on` 即可。
+
 ## 多订阅管理
 
 `cone-cli` 支持同时维护多份独立订阅配置，每份订阅是 `~/.config/mihomo/subs/<名字>/` 下的一个独立目录（各含自己的 `config.yaml` 与 `suburl`）。顶层 `config.yaml` 始终是一个**符号链接**，指向当前活跃订阅的配置——切换订阅即改软链并重载 mihomo，无需改动 systemd service。
@@ -239,6 +245,7 @@ cone-cli tun on                   # 开启 TUN 全局透明代理
 │   │   ├── measure.rs    # 延迟并发 + 流式吞吐测速（SpeedDetail）
 │   │   ├── ui.rs         # 颜色 / delay_tag / 表格渲染（unicode-width）
 │   │   ├── cmds.rs       # 全部子命令实现
+│   │   ├── tun.rs        # tun.yaml 生成/注入（TUN 不接管 IPv6）
 │   │   └── mihomo_setup.rs # mihomo 核心自动下载 + service 引导安装
 │   └── Cargo.toml
 └── mihomo@.service       # systemd 模板服务（TUN 需要 cap_net_admin）

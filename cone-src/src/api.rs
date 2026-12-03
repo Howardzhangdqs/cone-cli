@@ -250,6 +250,14 @@ impl Client {
         self.patch("/configs", body).await.map_err(|e| e.to_string())
     }
 
+    /// 热重载: 让 mihomo 从磁盘重读 config (含 tun/顶层 ipv6 等 PATCH 覆盖不了的字段)。
+    /// path/payload 留空 = 沿用启动时 -f 指定的配置文件。
+    pub async fn reload_configs(&self) -> Result<(), String> {
+        self.put("/configs?force=true", r#"{"path":"","payload":""}"#)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn tun_enabled(&self) -> Result<bool, String> {
         let v = self.get("/configs").await.map_err(|e| e.to_string())?;
         Ok(v.get("tun")

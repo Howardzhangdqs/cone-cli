@@ -537,8 +537,8 @@ async fn pull_one(client: &Client, cfg: &Config, name: &str, url: Option<&str>) 
     std::fs::write(&conf, &body).unwrap_or_else(|e| die(&format!("写入配置失败: {e}")));
     std::fs::write(&suburl, &url).unwrap_or_else(|e| die(&format!("保存订阅地址失败: {e}")));
 
-    // 注入 tun.yaml (幂等: 仅当 config 不含 ^tun: 才追加, 对齐第 393 行)
-    inject_tun_at(&conf, &cfg.conf_dir);
+    // 注入 tun.yaml (幂等: 无 ^tun: 段则追加, 有则只同步顶层 ipv6 行, 见 tun.rs)
+    crate::tun::inject_tun_at(&conf, &cfg.conf_dir);
     // 确保 external-controller 开启 (与 cfg.api 一致), 否则 cone-cli 无法连接 mihomo API
     if let Err(e) = ensure_external_controller_at(&conf, &cfg.api) {
         eprintln!("{}⚠ 注入 external-controller 失败: {e}{}", c.yellow, c.reset);
@@ -792,6 +792,8 @@ pub async fn cmd_sub(client: &Client, cfg: &Config, action: &str, name: Option<&
             if std::path::Path::new(&sub_conf(cfg, name)).exists() {
                 set_current_sub(cfg, name);
                 ensure_symlink(cfg, name);
+                // 切换的订阅可能早于 tun.yaml 创建, 补注入 (幂等)
+                crate::tun::inject_tun_at(&cfg.conf, &cfg.conf_dir);
                 reload_mihomo(cfg).await;
                 let nodes = std::fs::read_to_string(sub_conf(cfg, name))
                     .ok().map(|s| count_proxies(&s)).unwrap_or(0);
@@ -934,16 +936,39 @@ pub async fn cmd_tun(client: &Client, cfg: &Config, act: &str) {
             }
         }
         "on" => {
-            // 写 config: 只改 ^tun: 下一行的 enable (对齐 sed /{n;s/...}/, 非全文替换)
+            if client.version().await == "?" {
+                die("mihomo 未运行。先执行: cone-cli start (或 cone-cli service on)");
+            }
+            // 首次: 生成顶层 tun.yaml (含 ipv6:false — 防 TUN 接管残缺 IPv6,
+            // 否则微信等 App 被 TUN 本地代答握手骗过、失去 IPv4 回退, 公众号打不开)
+            if crate::tun::ensure_tun_yaml(&cfg.conf_dir) {
+                println!("{}✓ 已生成 {}/tun.yaml (ipv6:false — TUN 不接管 IPv6){}", c.dim, cfg.conf_dir, c.reset);
+            }
+            // 注入到当前订阅 config (幂等), 再翻转 enable (对齐 sed /{n;s/...}/)
+            crate::tun::inject_tun_at(&cfg.conf, &cfg.conf_dir);
             let _ = flip_tun_in_config(cfg, true);
-            let _ = client.patch_configs(r#"{"tun":{"enable":true}}"#).await;
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            // 热重载从磁盘重读 (PATCH 无法应用顶层 ipv6); 首次重建 TUN 可能
+            // device busy, 隔 2s 重试一次
+            let mut ok = false;
+            for _ in 0..2 {
+                let _ = client.reload_configs().await;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if client.tun_enabled().await.unwrap_or(false) {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                // 兜底: 运行时 PATCH (老行为; 注意 PATCH 不重读磁盘 ipv6 设置)
+                let _ = client.patch_configs(r#"{"tun":{"enable":true}}"#).await;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
             // on 必须回查 (对齐第 465-472 行), 失败提示 cap_net_admin
             let en = client.tun_enabled().await.unwrap_or(false);
             if en {
-                println!("{}✓ TUN 已开启{} — 所有流量走 mihomo", c.green, c.reset);
+                println!("{}✓ TUN 已开启{} — 所有流量走 mihomo (IPv6 不接管, 微信/公众号不受影响)", c.green, c.reset);
             } else {
-                die("TUN 开启失败 (mihomo 是否有 cap_net_admin 权限?)");
+                die("TUN 开启失败 (mihomo 是否有 cap_net_admin 权限? 可尝试: sudo systemctl restart mihomo@<用户>)");
             }
         }
         "off" => {
@@ -1052,25 +1077,7 @@ fn ensure_external_controller_at(conf: &str, api: &str) -> std::io::Result<()> {
     std::fs::write(conf, result)
 }
 
-/// 注入 tun.yaml 到目标 config (幂等: 仅当 config 不含 ^tun: 才追加)
-/// tun.yaml 顶层共享 (TUN 是全局设置, 与订阅无关), 但注入到每个订阅 config
-fn inject_tun_at(conf: &str, conf_dir: &str) {
-    let tun_yaml = format!("{}/tun.yaml", conf_dir);
-    if !std::path::Path::new(&tun_yaml).exists() {
-        return;
-    }
-    let content = std::fs::read_to_string(conf).unwrap_or_default();
-    if content.lines().any(|l| l.starts_with("tun:")) {
-        return; // 已含 tun 段, 跳过
-    }
-    let tun = std::fs::read_to_string(&tun_yaml).unwrap_or_default();
-    let mut combined = content;
-    if !combined.ends_with('\n') {
-        combined.push('\n');
-    }
-    combined.push_str(&tun);
-    std::fs::write(conf, &combined).unwrap_or_else(|e| die(&format!("注入 tun.yaml 失败: {e}")));
-}
+/// 注入 tun.yaml 已移至 tun.rs (订阅 update 与 sub use 也复用)
 
 // ============================== help ==============================
 pub fn cmd_help() {
@@ -1110,6 +1117,8 @@ pub fn cmd_help() {
     println!("                        sub current             显示当前订阅名");
     println!("  {}service{} <act>       控制 mihomo 服务 {{on|off|restart|status}}", c.green, c.reset);
     println!("  {}tun{} <act>           控制 TUN {{on|off|status}}", c.green, c.reset);
+    println!("                      首次 on 生成 tun.yaml 并使 TUN 不接管 IPv6");
+    println!("                      (避免残缺 v6 网络下微信/公众号失去 v4 回退)");
     println!("  {}help{}                显示本帮助", c.green, c.reset);
     println!();
     println!("{}【环境变量】{}(可选)", c.bold, c.reset);
